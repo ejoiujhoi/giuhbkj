@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>左右動画結合</title>
+<style>
+:root{color-scheme:light;--bg:#eef1f4;--panel:#fff;--ink:#17222d;--sub:#566573;--line:#c4ced8;--accent:#0b6e75;--on:#fff;--err:#b3261e}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#10171e;--panel:#19232d;--ink:#e6edf3;--sub:#9fb0bf;--line:#34475a;--accent:#4cc3c9;--on:#08262a;--err:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px 16px;background:var(--bg);color:var(--ink);font:15px/1.7 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif}
+main{max-width:920px;margin:auto}
+h1{font-size:1.5rem;margin:0 0 4px}
+p{margin:4px 0;color:var(--sub)}
+.pair{display:grid;grid-template-columns:1fr 1fr;margin:16px 0;border:1px solid var(--line);background:var(--panel)}
+.side{padding:12px;min-width:0}
+.side+.side{border-left:3px solid var(--accent)}
+video,canvas{display:block;max-width:100%;background:#000}
+.side video{width:100%;height:220px;margin:8px 0}
+input[type=file],input[type=range]{width:100%}
+button,.dl{font:inherit;font-weight:700;padding:10px 24px;border:0;border-radius:4px;background:var(--accent);color:var(--on);cursor:pointer;text-decoration:none;display:inline-block;margin:8px 8px 8px 0}
+button:disabled{opacity:.4;cursor:default}
+select{font:inherit}
+progress{width:100%;accent-color:var(--accent)}
+canvas,#result{margin:12px auto;max-height:70vh}
+#msg.err{color:var(--err)}
+[hidden]{display:none!important}
+@media (max-width:560px){.side{padding:8px}.side video{height:140px}}
+</style>
+</head>
+<body>
+<main>
+<h1>左右動画結合</h1>
+<p>高さが同じ2つの動画を横に並べ、音声を重ねて1本にします。長さは短い方に合わせます。動画は外部に送信されません。</p>
+
+<div class="pair">
+  <div class="side">
+    <label><b>左の動画</b><input type="file" id="f0" accept="video/*"></label>
+    <video id="v0" controls playsinline preload="auto"></video>
+    <p id="i0">未選択</p>
+    <label>音量 <output id="o0">100%</output><input type="range" id="g0" min="0" max="200" value="100"></label>
+  </div>
+  <div class="side">
+    <label><b>右の動画</b><input type="file" id="f1" accept="video/*"></label>
+    <video id="v1" controls playsinline preload="auto"></video>
+    <p id="i1">未選択</p>
+    <label>音量 <output id="o1">100%</output><input type="range" id="g1" min="0" max="200" value="100"></label>
+  </div>
+</div>
+
+<label>フレームレート <select id="fps"><option value="30">30 fps</option><option value="60">60 fps</option><option value="24">24 fps</option></select></label><br>
+<button id="go" disabled>結合する</button><button id="stop" hidden>中止</button>
+<p id="msg" role="status">左右の動画を選択してください。</p>
+<progress id="bar" max="1" value="0" hidden></progress>
+<canvas id="cv" hidden></canvas>
+<video id="result" controls playsinline hidden></video>
+<a id="dl" class="dl" hidden>動画を保存</a>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const ready = [false, false];
+let resultUrl, cancel;
+
+function say(text, err) { $('msg').textContent = text; $('msg').className = err ? 'err' : ''; }
+
+function check() {
+  $('go').disabled = true;
+  if (!ready[0] || !ready[1]) return say('左右の動画を選択してください。');
+  const a = $('v0'), b = $('v1');
+  if (a.videoHeight !== b.videoHeight)
+    return say(`高さが一致しません(左 ${a.videoHeight}px、右 ${b.videoHeight}px)。同じ高さの動画を選んでください。`, true);
+  $('go').disabled = false;
+  const d = Math.min(a.duration, b.duration);
+  say(`出力: ${a.videoWidth + b.videoWidth}×${a.videoHeight}` + (isFinite(d) ? `、約${d.toFixed(1)}秒` : ''));
+}
+
+[0, 1].forEach(n => {
+  const v = $('v' + n);
+  $('f' + n).onchange = e => {
+    ready[n] = false;
+    if (v.src) URL.revokeObjectURL(v.src);
+    const file = e.target.files[0];
+    if (file) v.src = URL.createObjectURL(file); else v.removeAttribute('src');
+    $('i' + n).textContent = file ? '読み込み中' : '未選択';
+    check();
+  };
+  v.onloadedmetadata = () => {
+    if (!v.videoWidth) return v.onerror();
+    ready[n] = true;
+    $('i' + n).textContent = `${v.videoWidth}×${v.videoHeight}` + (isFinite(v.duration) ? `、${v.duration.toFixed(1)}秒` : '');
+    check();
+  };
+  v.onerror = () => {
+    if (!v.getAttribute('src')) return;
+    ready[n] = false;
+    $('i' + n).textContent = 'このブラウザでは再生できない形式です';
+    check();
+  };
+  $('g' + n).oninput = e => $('o' + n).textContent = e.target.value + '%';
+});
+
+// 非表示タブでもタイマーが間引かれにくいようWorkerを使う
+function ticker(ms, fn) {
+  try {
+    const url = URL.createObjectURL(new Blob([`setInterval(()=>postMessage(0),${ms})`]));
+    const w = new Worker(url);
+    w.onmessage = fn;
+    return () => { w.terminate(); URL.revokeObjectURL(url); };
+  } catch {
+    const t = setInterval(fn, ms);
+    return () => clearInterval(t);
+  }
+}
+
+function load(src) {
+  return new Promise((ok, ng) => {
+    const v = document.createElement('video');
+    v.playsInline = true;
+    v.preload = 'auto';
+    v.oncanplay = () => { v.oncanplay = null; ok(v); };
+    v.onerror = () => ng(new Error('動画を読み込めませんでした'));
+    v.src = src;
+  });
+}
+
+async function merge() {
+  if (!window.MediaRecorder || !$('cv').captureStream)
+    return say('このブラウザは録画機能に対応していません。最新のChromeかEdgeを使ってください。', true);
+
+  const lock = on => ['f0','f1','g0','g1','fps','go'].forEach(id => $(id).disabled = on);
+  lock(true);
+  $('stop').hidden = false;
+  $('result').hidden = $('dl').hidden = true;
+  $('v0').pause(); $('v1').pause(); $('result').pause();
+
+  const ac = new AudioContext(); // クリック直後に生成する必要がある
+  let vids = [], stopTick, rec, stream, aborted = false;
+  try {
+    await ac.resume();
+    vids = await Promise.all([load($('v0').src), load($('v1').src)]);
+    const [a, b] = vids;
+    const w = a.videoWidth + b.videoWidth, h = a.videoHeight;
+    const cv = $('cv'), ctx = cv.getContext('2d', { alpha: false });
+    cv.width = w + w % 2;   // 奇数サイズは1px余白を足して偶数にする
+    cv.height = h + h % 2;
+    cv.hidden = false;
+    const draw = () => { ctx.drawImage(a, 0, 0); ctx.drawImage(b, a.videoWidth, 0); };
+    draw();
+
+    const dest = ac.createMediaStreamDestination();
+    const limiter = ac.createDynamicsCompressor(); // 重ねた音の音割れを抑える
+    limiter.threshold.value = -3; limiter.ratio.value = 20; limiter.knee.value = 0;
+    limiter.connect(dest);
+    vids.forEach((v, n) => {
+      const g = ac.createGain();
+      g.gain.value = $('g' + n).value / 100;
+      ac.createMediaElementSource(v).connect(g).connect(limiter);
+    });
+
+    const fps = +$('fps').value;
+    stream = cv.captureStream(fps);
+    stream.addTrack(dest.stream.getAudioTracks()[0]);
+    const type = ['video/mp4;codecs=avc1.640034,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+      .find(t => MediaRecorder.isTypeSupported(t));
+    rec = new MediaRecorder(stream, {
+      mimeType: type,
+      videoBitsPerSecond: Math.round(Math.min(40e6, Math.max(4e6, w * h * fps * 0.12))),
+      audioBitsPerSecond: 192000
+    });
+    const chunks = [];
+    rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+
+    const dur = Math.min(a.duration, b.duration);
+    $('bar').hidden = false; $('bar').value = 0;
+    say('結合中です。このタブを表示したままお待ちください。');
+
+    rec.start(1000);
+    await Promise.all(vids.map(v => v.play()));
+    await new Promise((ok, ng) => {
+      rec.onerror = () => ng(new Error('録画に失敗しました'));
+      cancel = () => { aborted = true; ok(); };
+      stopTick = ticker(1000 / fps, () => {
+        const t = Math.min(a.currentTime, b.currentTime);
+        if (a.ended || b.ended || t >= dur - 0.02) return ok();
+        draw();
+        if (isFinite(dur)) $('bar').value = t / dur;
+        // 同期ずれの補正
+        const diff = a.currentTime - b.currentTime;
+        a.playbackRate = diff > 0.08 ? 0.95 : 1;
+        b.playbackRate = diff < -0.08 ? 0.95 : 1;
+      });
+    });
+    stopTick();
+    vids.forEach(v => v.pause());
+    await new Promise(ok => { rec.onstop = ok; rec.stop(); });
+
+    if (aborted) return say('中止しました。');
+    const blob = new Blob(chunks, { type: rec.mimeType });
+    const ext = rec.mimeType.includes('mp4') ? 'mp4' : 'webm';
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+    resultUrl = URL.createObjectURL(blob);
+    $('result').src = resultUrl;
+    $('dl').href = resultUrl;
+    $('dl').download = 'merged.' + ext;
+    $('result').hidden = $('dl').hidden = false;
+    say(`完成しました(${ext.toUpperCase()}、${(blob.size / 1048576).toFixed(1)} MB)。`);
+  } catch (e) {
+    say('結合できませんでした: ' + e.message, true);
+  } finally {
+    stopTick?.();
+    if (rec && rec.state !== 'inactive') rec.stop();
+    stream?.getTracks().forEach(t => t.stop());
+    vids.forEach(v => { v.pause(); v.removeAttribute('src'); v.load(); });
+    ac.close();
+    lock(false);
+    $('stop').hidden = $('bar').hidden = $('cv').hidden = true;
+  }
+}
+
+$('go').onclick = merge;
+$('stop').onclick = () => cancel?.();
+</script>
+</body>
+</html>
